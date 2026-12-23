@@ -1,35 +1,76 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Dict, Any, List
+from zoneinfo import ZoneInfo
 
-async def calculate_monthly_revenue(property_id: str, month: int, year: int, db_session=None) -> Decimal:
-    """
-    Calculates revenue for a specific month.
-    """
 
-    start_date = datetime(year, month, 1)
-    if month < 12:
-        end_date = datetime(year, month + 1, 1)
-    else:
-        end_date = datetime(year + 1, 1, 1)
-        
-    print(f"DEBUG: Querying revenue for {property_id} from {start_date} to {end_date}")
-
-    # SQL Simulation (This would be executed against the actual DB)
-    query = """
-        SELECT SUM(total_amount) as total
-        FROM reservations
-        WHERE property_id = $1
-        AND tenant_id = $2
-        AND check_in_date >= $3
-        AND check_in_date < $4
+async def calculate_monthly_revenue(
+    property_id: str,
+    tenant_id: str,
+    month: int,
+    year: int,
+    db_session=None,
+) -> Decimal:
     """
-    
-    # In production this query executes against a database session.
-    # result = await db.fetch_val(query, property_id, tenant_id, start_date, end_date)
-    # return result or Decimal('0')
-    
-    return Decimal('0') # Placeholder for now until DB connection is finalized
+    Calculates revenue for a specific month, using the property's local timezone
+    for month boundaries. Revenue is attributed to the month of check-in.
+    """
+    if not 1 <= month <= 12:
+        raise ValueError(f"month must be between 1 and 12, got {month}")
+
+    async def _query(connection) -> Decimal:
+        tz_row = await connection.fetchrow(
+            """
+            SELECT timezone
+            FROM properties
+            WHERE id = $1 AND tenant_id = $2
+            """,
+            property_id,
+            tenant_id,
+        )
+
+        tz_name = (tz_row["timezone"] if tz_row else None) or "UTC"
+        property_tz = ZoneInfo(tz_name)
+
+        start_local = datetime(year, month, 1, tzinfo=property_tz)
+        end_local = (
+            datetime(year, month + 1, 1, tzinfo=property_tz)
+            if month < 12
+            else datetime(year + 1, 1, 1, tzinfo=property_tz)
+        )
+
+        # Compare timestamptz columns against UTC instants for local month boundaries.
+        start_utc = start_local.astimezone(timezone.utc)
+        end_utc = end_local.astimezone(timezone.utc)
+
+        row = await connection.fetchrow(
+            """
+            SELECT SUM(total_amount) AS total
+            FROM reservations
+            WHERE property_id = $1
+            AND tenant_id = $2
+            AND check_in_date >= $3
+            AND check_in_date < $4
+            """,
+            property_id,
+            tenant_id,
+            start_utc,
+            end_utc,
+        )
+
+        if row is None or row["total"] is None:
+            return Decimal("0")
+        return Decimal(str(row["total"]))
+
+    if db_session is not None:
+        return await _query(db_session)
+
+    from app.core.database_pool import db_pool
+    await db_pool.initialize()
+    if not db_pool.pool:
+        raise RuntimeError("Database pool not available")
+    async with db_pool.acquire() as connection:
+        return await _query(connection)
 
 async def calculate_total_revenue(property_id: str, tenant_id: str) -> Dict[str, Any]:
     """
